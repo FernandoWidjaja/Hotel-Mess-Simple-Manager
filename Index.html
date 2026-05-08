@@ -1,0 +1,635 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <base target="_top">
+    <title>Mess Manager Pro</title>
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  </head>
+  <body class="bg-gray-100">
+    <div id="root"></div>
+
+    <script type="text/babel">
+      const { useState, useEffect } = React;
+
+      const runGoogleScript = (functionName, ...args) => {
+        return new Promise((resolve, reject) => {
+          if (typeof google !== 'undefined' && google.script) {
+            google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[functionName](...args);
+          } else {
+             setTimeout(() => resolve([]), 500); 
+          }
+        });
+      };
+
+      function App() {
+        const [activeTab, setActiveTab] = useState('board'); 
+        const [activeFloor, setActiveFloor] = useState('ALL');
+        const [rooms, setRooms] = useState([]);
+        const [participants, setParticipants] = useState([]);
+        const [keyLogs, setKeyLogs] = useState([]);
+        const [isLoading, setIsLoading] = useState(true);
+        const [isSyncing, setIsSyncing] = useState(false);
+        const [toast, setToast] = useState(null); 
+        const [today] = useState(new Date().toISOString().split('T')[0]); 
+        
+        // --- MULTI ROLE AUTHENTICATION ---
+        const [userRole, setUserRole] = useState(null); 
+        const [userName, setUserName] = useState(''); // Menyimpan nama asli (Prandika, Pretty)
+        const [showLoginModal, setShowLoginModal] = useState(false);
+        
+        // Form Login
+        const [loginData, setLoginData] = useState({ username: '', password: '' });
+        const [isVerifying, setIsVerifying] = useState(false);
+
+        // Form Tambah / Modal
+        const [showAddModal, setShowAddModal] = useState(false);
+        const [keyActionModal, setKeyActionModal] = useState(null);
+        const [selectedKeyTaker, setSelectedKeyTaker] = useState('');
+        
+        // State Khusus "Orang Lain / Teknisi"
+        const [customTakerName, setCustomTakerName] = useState('');
+        const [customTakerRole, setCustomTakerRole] = useState('');
+
+        const [newParticipant, setNewParticipant] = useState({ 
+          name: '', program: '', checkInDate: today, checkOutDate: '', duration: 'custom' 
+        });
+
+        const showToast = (message, type = 'error') => {
+          setToast({ message, type });
+          setTimeout(() => setToast(null), 3500); 
+        };
+
+        // --- FITUR AUTO LOGOUT (15 MENIT) ---
+        useEffect(() => {
+          let timeout;
+          const resetTimer = () => {
+            clearTimeout(timeout);
+            if (userRole) {
+              timeout = setTimeout(() => {
+                setUserRole(null);
+                setUserName('');
+                showToast('Sesi berakhir otomatis (15 Menit tidak aktif). Silakan Login kembali.', 'error');
+              }, 15 * 60 * 1000); // 15 menit
+            }
+          };
+          
+          window.addEventListener('mousemove', resetTimer);
+          window.addEventListener('keydown', resetTimer);
+          window.addEventListener('click', resetTimer);
+          
+          resetTimer(); // Init
+          return () => {
+            window.removeEventListener('mousemove', resetTimer);
+            window.removeEventListener('keydown', resetTimer);
+            window.removeEventListener('click', resetTimer);
+            clearTimeout(timeout);
+          }
+        }, [userRole]);
+
+        // --- FUNGSI TARIK DATA (ANTI-CACHE & AUTO REFRESH) ---
+        const fetchSemuaData = async (isManualSync = false) => {
+          if (isManualSync) setIsSyncing(true);
+          try {
+            const antiCache = new Date().getTime(); 
+            const [dataKamar, dataPeserta, dataLog] = await Promise.all([
+              runGoogleScript('getKamarDariSheets', antiCache),
+              runGoogleScript('getPesertaDariSheets', antiCache),
+              runGoogleScript('getLogKunciDariSheets', antiCache)
+            ]);
+            
+            if (dataKamar && dataKamar.length > 0) setRooms(dataKamar);
+            if (dataPeserta && dataPeserta.length > 0) setParticipants(dataPeserta);
+            if (dataLog && dataLog.length > 0) setKeyLogs(dataLog);
+            
+            if (isManualSync) showToast('Data tersinkronisasi!', 'success');
+          } catch (error) {
+            console.error(error);
+            if (isManualSync) showToast('Gagal menyinkronkan data.', 'error');
+          } finally {
+            setIsLoading(false);
+            if (isManualSync) setIsSyncing(false);
+          }
+        };
+
+        useEffect(() => {
+          fetchSemuaData();
+          const interval = setInterval(() => { fetchSemuaData(false); }, 30000); 
+          return () => clearInterval(interval);
+        }, []);
+
+        const handleManualSync = () => { fetchSemuaData(true); };
+
+        // --- LOGIKA LOGIN KE DATABASE USERS ---
+        const handleLogin = async (e) => {
+          e.preventDefault();
+          setIsVerifying(true);
+          try {
+            const response = await runGoogleScript('loginUser', loginData.username, loginData.password);
+            
+            if (response && response.success) {
+              setUserRole(response.role);
+              setUserName(response.name);
+              setShowLoginModal(false); 
+              setLoginData({username: '', password: ''});
+              showToast(`Selamat datang, ${response.name}!`, 'success');
+            } else {
+              showToast(response.message || 'Gagal Login.', 'error');
+            }
+          } catch (error) {
+            showToast('Gagal terhubung ke Server Database.', 'error');
+          } finally {
+            setIsVerifying(false);
+          }
+        };
+
+        const requireAccess = (allowedRoles, actionFunction) => {
+          if(!userRole || !allowedRoles.includes(userRole)) {
+            setShowLoginModal(true);
+            showToast('Akses ditolak. Silakan Login.', 'error');
+          } else {
+            actionFunction();
+          }
+        };
+
+        // --- LOGIKA DRAG & DROP ---
+        const handleDragStart = (e, participantId) => {
+          if(userRole !== 'ADMIN') { e.preventDefault(); return; }
+          e.dataTransfer.setData('participantId', participantId);
+          setTimeout(() => { e.target.classList.add('opacity-50'); }, 0);
+        };
+        const handleDragEnd = (e) => { e.target.classList.remove('opacity-50'); };
+        const handleDragOver = (e) => { e.preventDefault(); };
+
+        const handleDrop = async (e, targetRoomId) => {
+          e.preventDefault();
+          if(userRole !== 'ADMIN') return;
+          
+          const participantId = e.dataTransfer.getData('participantId');
+          const pData = participants.find(p => p.id === participantId);
+          if(!pData) return;
+          
+          if (targetRoomId !== null && targetRoomId !== 'CHECKOUT') {
+            const targetRoom = rooms.find(r => r.id === targetRoomId);
+            const currentOccupants = participants.filter(p => p.roomId === targetRoomId).length;
+            if (currentOccupants >= targetRoom.capacity) {
+              showToast(`Kamar ${targetRoom.name} sudah penuh!`, 'error');
+              return; 
+            }
+          }
+
+          setParticipants(prev => prev.map(p => p.id === participantId ? { ...p, roomId: targetRoomId } : p));
+          
+          try {
+            const tName = targetRoomId === 'CHECKOUT' ? 'CHECKOUT' : rooms.find(r => r.id === targetRoomId)?.name || 'Unknown';
+            await runGoogleScript('pindahKamarPeserta', participantId, pData.name, targetRoomId, tName, userName);
+            if (targetRoomId === 'CHECKOUT') showToast('Peserta dipindah ke Check-out', 'success');
+          } catch (error) {
+            showToast('Gagal menyimpan perpindahan.', 'error');
+          }
+        };
+
+        // --- BUKU KUNCI ---
+        const openKeyModal = (roomId, currentStatus) => {
+          const occupants = participants.filter(p => p.roomId === roomId);
+          setKeyActionModal({ roomId, status: currentStatus, occupants });
+          setSelectedKeyTaker(occupants.length > 0 ? occupants[0].name : 'Orang Lain');
+          setCustomTakerName('');
+          setCustomTakerRole('');
+        };
+
+        const confirmKeyAction = async () => {
+          const { roomId, status } = keyActionModal;
+          const room = rooms.find(r => r.id === roomId);
+          const newStatus = status === 'RESEPSIONIS' ? 'DIPEGANG_PENGHUNI' : 'RESEPSIONIS';
+          const actionText = newStatus === 'DIPEGANG_PENGHUNI' ? 'DIAMBIL' : 'DITITIP';
+
+          // Logika Kustomisasi Nama Pengambil Kunci
+          let finalTakerName = selectedKeyTaker;
+          if (selectedKeyTaker === 'Orang Lain') {
+             if (!customTakerName || !customTakerRole) {
+                 showToast('Harap isi Nama dan Jabatan Pengambil Kunci!', 'error');
+                 return;
+             }
+             finalTakerName = `${customTakerName} (${customTakerRole})`;
+          }
+
+          const newLog = {
+            id: 'L' + Date.now(),
+            time: new Date().toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}) + ' - Hari ini',
+            room: room.name, action: actionText, by: finalTakerName, admin: userName // Catat nama admin/satpam yg login
+          };
+
+          setRooms(prev => prev.map(r => r.id === roomId ? { ...r, keyStatus: newStatus } : r));
+          setKeyLogs([newLog, ...keyLogs]);
+          setKeyActionModal(null);
+          
+          try {
+            await runGoogleScript('updateStatusKunci', roomId, newStatus, newLog);
+            showToast(`Kunci berhasil ${actionText.toLowerCase()}`, 'success');
+          } catch (error) { showToast('Gagal mencatat status kunci.', 'error'); }
+        };
+
+        // --- TAMBAH PESERTA & DURASI ---
+        const calculateOutDate = (inDate, durationVal) => {
+          if (durationVal === 'none') return '';
+          if (durationVal === 'custom') return newParticipant.checkOutDate;
+          const dateObj = new Date(inDate);
+          dateObj.setMonth(dateObj.getMonth() + parseInt(durationVal));
+          return dateObj.toISOString().split('T')[0];
+        };
+
+        const handleDurationChange = (e) => {
+          const val = e.target.value;
+          const newOutDate = calculateOutDate(newParticipant.checkInDate, val);
+          setNewParticipant({...newParticipant, duration: val, checkOutDate: newOutDate});
+        };
+        const handleCheckInChange = (e) => {
+          const val = e.target.value;
+          const newOutDate = calculateOutDate(val, newParticipant.duration);
+          setNewParticipant({...newParticipant, checkInDate: val, checkOutDate: newOutDate});
+        };
+
+        const handleAddParticipant = async (e) => {
+          e.preventDefault();
+          if (!newParticipant.name || !newParticipant.program || !newParticipant.checkInDate) {
+            showToast('Isi Nama, Program, dan Tanggal Masuk!', 'error'); return;
+          }
+          if (newParticipant.duration === 'custom' && !newParticipant.checkOutDate) {
+            showToast('Isi Tanggal Keluar jika memilih Custom!', 'error'); return;
+          }
+
+          const newEntry = {
+            id: 'p' + Date.now(),
+            name: newParticipant.name.toUpperCase(), program: newParticipant.program.toUpperCase(),
+            checkInDate: newParticipant.checkInDate, checkOutDate: newParticipant.checkOutDate, roomId: null 
+          };
+          
+          setParticipants([newEntry, ...participants]);
+          setShowAddModal(false);
+          setNewParticipant({ name: '', program: '', checkInDate: today, checkOutDate: '', duration: 'custom' });
+          
+          try {
+            await runGoogleScript('simpanPesertaBaru', newEntry, userName);
+            showToast('Peserta baru berhasil ditambahkan!', 'success');
+          } catch (error) { showToast('Gagal menyimpan ke Database.', 'error'); }
+        };
+
+        // --- PENGATURAN KAMAR ---
+        const handleAddRoom = async () => {
+          const newRoom = { id: 'r' + Date.now(), name: `Kamar Baru`, floor: 1, capacity: 4, keyStatus: 'RESEPSIONIS', gender: 'Campur' };
+          setRooms([...rooms, newRoom]);
+          try {
+            await runGoogleScript('tambahKamarBaru', newRoom);
+            showToast('Kamar baru ditambahkan!', 'success');
+          } catch (error) { showToast('Gagal menambah kamar!', 'error'); }
+        };
+
+        const handleDeleteRoom = async (roomId) => {
+          const occupants = participants.filter(p => p.roomId === roomId);
+          if(occupants.length > 0) { showToast('Kosongkan kamar terlebih dahulu!', 'error'); return; }
+          setRooms(rooms.filter(r => r.id !== roomId));
+          try {
+            await runGoogleScript('hapusKamarData', roomId);
+            showToast('Kamar dihapus.', 'success');
+          } catch (error) { showToast('Gagal menghapus kamar.', 'error'); }
+        };
+        
+        const handleUpdateRoomField = async (roomId, field, value) => {
+          const updatedRooms = rooms.map(r => r.id === roomId ? {...r, [field]: value} : r);
+          setRooms(updatedRooms);
+          try {
+            const roomToUpdate = updatedRooms.find(r => r.id === roomId);
+            await runGoogleScript('updateDataKamar', roomToUpdate);
+          } catch (error) {}
+        };
+
+        const floors = [...new Set(rooms.map(r => Number(r.floor)))].sort();
+        const getGenderIcon = (gender) => { if(gender === 'Pria') return '👨'; if(gender === 'Wanita') return '👩'; return '👫'; };
+
+        const renderParticipantCard = (p) => {
+          const hasOutDate = p.checkOutDate && p.checkOutDate.trim() !== '';
+          const outDate = hasOutDate ? new Date(p.checkOutDate) : null;
+          const currentDate = new Date(today);
+          const diffDays = outDate ? Math.ceil((outDate - currentDate) / (1000 * 60 * 60 * 24)) : null;
+          
+          let isWarning = p.roomId !== 'CHECKOUT' && hasOutDate && diffDays !== null && diffDays <= 30; 
+          let isCheckout = p.roomId === 'CHECKOUT';
+          
+          return (
+            <div key={p.id} draggable={userRole === 'ADMIN' && !isCheckout} onDragStart={(e) => handleDragStart(e, p.id)} onDragEnd={handleDragEnd}
+              className={`p-3 mb-2 rounded-lg border shadow-sm ${userRole === 'ADMIN' && !isCheckout ? 'cursor-move' : 'cursor-default'} hover:shadow-md transition-all 
+                ${isCheckout ? 'bg-gray-700 border-gray-600 opacity-90' : isWarning ? 'bg-red-50 border-red-200' : 'bg-white border-gray-200'}`}
+            >
+              <div className="flex justify-between items-start">
+                <p className={`font-semibold text-sm ${isCheckout ? 'text-gray-100' : isWarning ? 'text-red-700' : 'text-gray-800'}`}>{p.name}</p>
+                {isWarning && !isCheckout && <span title="Jatuh tempo < 1 Bulan">⚠️</span>}
+              </div>
+              <p className={`text-xs mt-1 line-clamp-1 ${isCheckout ? 'text-gray-400' : 'text-gray-500'}`}>{p.program}</p>
+              
+              {!isCheckout && (
+                <div className="flex flex-col gap-2 mt-2">
+                  <div className="flex justify-between items-center text-[10px] text-gray-400">
+                    <span>📅 {p.checkInDate || '-'}</span>
+                    <span className={`${diffDays !== null && diffDays < 0 ? 'text-red-600 font-bold' : isWarning ? 'text-red-400' : ''}`}>🕒 {hasOutDate ? p.checkOutDate : 'TBA'}</span>
+                  </div>
+                  {userRole === 'ADMIN' && (
+                    <select className="text-[10px] border border-gray-300 rounded px-1 py-0.5 bg-gray-50 outline-none text-gray-700 w-full mt-1"
+                      value={p.roomId || ''} onChange={(e) => handleDrop({preventDefault:()=>{}, dataTransfer:{getData:()=>p.id}}, e.target.value || null)}>
+                      <option value="">-- Pindah ke Antrean --</option>
+                      {rooms.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
+                      <option value="CHECKOUT">Check-out (Selesai)</option>
+                    </select>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        };
+
+        if (isLoading) return (<div className="min-h-screen flex items-center justify-center font-bold text-gray-600">⏳ Memuat Database...</div>);
+
+        return (
+          <div className="min-h-screen bg-gray-100 flex flex-col font-sans">
+            
+            {toast && (
+              <div className={`fixed top-5 left-1/2 transform -translate-x-1/2 z-50 flex items-center gap-2 px-6 py-3 rounded-xl shadow-xl transition-all duration-300 ${toast.type === 'error' ? 'bg-red-600 text-white' : 'bg-green-600 text-white'}`}>
+                <span className="font-medium text-sm">{toast.message}</span>
+              </div>
+            )}
+
+            {/* MODAL LOGIN */}
+            {showLoginModal && (
+              <div className="fixed inset-0 bg-black bg-opacity-60 z-50 flex items-center justify-center p-4">
+                <div className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-sm">
+                  <h3 className="text-lg font-bold mb-4 text-center">🔒 Login Sistem</h3>
+                  <form onSubmit={handleLogin} className="flex flex-col gap-3">
+                    <input type="text" value={loginData.username} onChange={(e)=>setLoginData({...loginData, username: e.target.value.toLowerCase()})} placeholder="Username" className="border p-2 rounded outline-none focus:border-blue-500" required disabled={isVerifying} />
+                    <input type="password" value={loginData.password} onChange={(e)=>setLoginData({...loginData, password: e.target.value})} placeholder="Password" className="border p-2 rounded outline-none focus:border-blue-500 mb-2" required disabled={isVerifying} />
+                    
+                    <div className="flex gap-2">
+                      <button type="button" onClick={()=>setShowLoginModal(false)} className="flex-1 py-2 bg-gray-200 rounded font-semibold text-gray-700" disabled={isVerifying}>Batal</button>
+                      <button type="submit" className={`flex-1 py-2 ${isVerifying ? 'bg-blue-400' : 'bg-blue-600'} text-white rounded font-semibold`} disabled={isVerifying}>
+                        {isVerifying ? 'Mengecek...' : 'Login'}
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            )}
+
+            {/* MODAL KUNCI */}
+            {keyActionModal && (
+              <div className="fixed inset-0 bg-black bg-opacity-60 z-50 flex items-center justify-center p-4">
+                <div className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-sm">
+                  <h3 className="text-lg font-bold mb-4">🔑 Konfirmasi Kunci</h3>
+                  <p className="text-sm text-gray-600 mb-4">Kamar <b>{rooms.find(r => r.id === keyActionModal.roomId)?.name}</b> {keyActionModal.status === 'RESEPSIONIS' ? ' akan DIAMBIL oleh:' : ' akan DITITIPKAN oleh:'}</p>
+                  
+                  <select value={selectedKeyTaker} onChange={(e)=>setSelectedKeyTaker(e.target.value)} className="w-full border p-2 rounded mb-3 outline-none">
+                    {keyActionModal.occupants.map(o => (<option key={o.id} value={o.name}>{o.name}</option>))}
+                    <option value="Orang Lain">Orang Lain / Teknisi</option>
+                  </select>
+
+                  {/* ISIAN DINAMIS JIKA "ORANG LAIN" DIPILIH */}
+                  {selectedKeyTaker === 'Orang Lain' && (
+                    <div className="bg-blue-50 p-3 rounded border border-blue-100 mb-4 flex flex-col gap-2">
+                       <input type="text" placeholder="Ketik Nama Lengkap..." value={customTakerName} onChange={(e)=>setCustomTakerName(e.target.value)} className="w-full border p-2 rounded outline-none text-sm" />
+                       <select value={customTakerRole} onChange={(e)=>setCustomTakerRole(e.target.value)} className="w-full border p-2 rounded outline-none text-sm text-gray-600">
+                          <option value="">-- Pilih Jabatan --</option>
+                          <option value="Teknisi">Teknisi</option>
+                          <option value="Koordinator Mess">Koordinator Mess</option>
+                          <option value="ART">ART / Cleaning Service</option>
+                          <option value="BMGA">BMGA</option>
+                          <option value="Lainnya">Lainnya</option>
+                       </select>
+                    </div>
+                  )}
+
+                  <div className="flex gap-2 mt-2">
+                    <button onClick={()=>setKeyActionModal(null)} className="flex-1 py-2 bg-gray-200 rounded font-semibold text-gray-700">Batal</button>
+                    <button onClick={confirmKeyAction} className="flex-1 py-2 bg-blue-600 text-white rounded font-semibold">Konfirmasi</button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* MODAL TAMBAH PESERTA */}
+            {showAddModal && (
+              <div className="fixed inset-0 bg-black bg-opacity-50 z-50 flex items-center justify-center p-4">
+                <div className="bg-white rounded-xl shadow-2xl w-full max-w-md overflow-hidden">
+                  <div className="bg-blue-900 p-4 text-white flex justify-between items-center">
+                    <h3 className="font-bold">👤+ Tambah Peserta Baru</h3>
+                    <button onClick={() => setShowAddModal(false)} className="hover:text-red-300">❌</button>
+                  </div>
+                  <form onSubmit={handleAddParticipant} className="p-6 flex flex-col gap-4">
+                    <div>
+                      <label className="block text-sm font-semibold text-gray-700 mb-1">Nama Lengkap</label>
+                      <input type="text" value={newParticipant.name} onChange={e => setNewParticipant({...newParticipant, name: e.target.value})} className="w-full border border-gray-300 rounded-lg px-3 py-2 focus:border-blue-500 outline-none" required />
+                    </div>
+                    <div>
+                      <label className="block text-sm font-semibold text-gray-700 mb-1">Program / Divisi</label>
+                      <input type="text" value={newParticipant.program} onChange={e => setNewParticipant({...newParticipant, program: e.target.value})} className="w-full border border-gray-300 rounded-lg px-3 py-2 focus:border-blue-500 outline-none" required />
+                    </div>
+                    <div className="grid grid-cols-2 gap-4 border-t border-gray-100 pt-3 mt-1">
+                      <div>
+                        <label className="block text-sm font-semibold text-gray-700 mb-1">Tgl Masuk</label>
+                        <input type="date" value={newParticipant.checkInDate} onChange={handleCheckInChange} className="w-full border border-gray-300 rounded-lg px-3 py-2 outline-none text-sm" required />
+                      </div>
+                      <div>
+                        <label className="block text-sm font-semibold text-gray-700 mb-1">Durasi Mess</label>
+                        <select value={newParticipant.duration} onChange={handleDurationChange} className="w-full border border-gray-300 rounded-lg px-3 py-2 outline-none text-sm bg-white">
+                          <option value="1">1 Bulan</option>
+                          <option value="3">3 Bulan</option>
+                          <option value="6">6 Bulan</option>
+                          <option value="custom">Pilih Manual...</option>
+                          <option value="none">Belum Ditentukan</option>
+                        </select>
+                      </div>
+                    </div>
+                    {newParticipant.duration === 'custom' && (
+                      <div className="bg-orange-50 p-3 rounded-lg border border-orange-100">
+                        <label className="block text-sm font-semibold text-orange-800 mb-1">Pilih Tanggal Keluar</label>
+                        <input type="date" value={newParticipant.checkOutDate} onChange={e => setNewParticipant({...newParticipant, checkOutDate: e.target.value})} className="w-full border border-orange-300 rounded-lg px-3 py-2 outline-none text-sm" required={newParticipant.duration === 'custom'} />
+                      </div>
+                    )}
+                    {newParticipant.duration !== 'custom' && newParticipant.duration !== 'none' && (
+                      <div className="text-xs text-gray-500 bg-gray-50 p-2 rounded border text-center">Estimasi Check-out: <strong className="text-gray-700">{newParticipant.checkOutDate}</strong></div>
+                    )}
+                    <div className="flex gap-3 mt-4">
+                      <button type="button" onClick={() => setShowAddModal(false)} className="flex-1 py-2 border rounded-lg text-gray-600 font-semibold">Batal</button>
+                      <button type="submit" className="flex-1 py-2 bg-blue-600 text-white rounded-lg font-semibold">Simpan ke Antrean</button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            )}
+
+            <header className="bg-blue-900 text-white border-b border-blue-800 px-6 py-3 shadow-md z-10 flex flex-wrap justify-between items-center gap-4">
+              <h1 className="text-xl font-bold whitespace-nowrap">🏠 Mess Manager</h1>
+              
+              <div className="flex bg-blue-800 rounded-lg p-1 shrink-0">
+                <button onClick={() => setActiveTab('board')} className={`flex items-center gap-2 px-3 py-1.5 rounded-md text-sm font-medium transition-all ${activeTab === 'board' ? 'bg-white text-blue-900 shadow' : 'text-blue-100 hover:text-white hover:bg-blue-700'}`}>📋 Papan</button>
+                <button onClick={() => setActiveTab('keys')} className={`flex items-center gap-2 px-3 py-1.5 rounded-md text-sm font-medium transition-all ${activeTab === 'keys' ? 'bg-white text-blue-900 shadow' : 'text-blue-100 hover:text-white hover:bg-blue-700'}`}>🔑 Kunci</button>
+                {userRole === 'ADMIN' && <button onClick={() => setActiveTab('settings')} className={`flex items-center gap-2 px-3 py-1.5 rounded-md text-sm font-medium transition-all ${activeTab === 'settings' ? 'bg-white text-blue-900 shadow' : 'text-blue-100 hover:text-white hover:bg-blue-700'}`}>⚙️ Seting</button>}
+              </div>
+              
+              <div className="flex items-center gap-3">
+                <button onClick={handleManualSync} disabled={isSyncing} className={`bg-blue-800 hover:bg-blue-700 px-3 py-1 rounded text-sm text-white font-semibold border border-blue-600 flex items-center gap-1 ${isSyncing ? 'opacity-50' : ''}`}>
+                  {isSyncing ? '⏳' : '🔄'} Sync
+                </button>
+                {!userRole ? (
+                  <button onClick={()=>setShowLoginModal(true)} className="bg-blue-700 hover:bg-blue-600 px-4 py-1.5 rounded text-sm font-semibold border border-blue-500 shrink-0">Login Sistem</button>
+                ) : (
+                  <div className="flex items-center gap-3">
+                    <span className="text-sm font-medium text-blue-200 hidden sm:block">Halo, {userName}</span>
+                    <button onClick={()=>{setUserRole(null); setUserName(''); setActiveTab('board');}} className="bg-red-600 hover:bg-red-500 px-3 py-1.5 rounded text-sm font-semibold shrink-0">Logout</button>
+                  </div>
+                )}
+              </div>
+            </header>
+
+            <main className="flex-1 overflow-hidden p-4 md:p-6">
+              {activeTab === 'board' && (
+                <div className="flex flex-col h-full">
+                  <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-4 gap-3">
+                    <div className="flex gap-2 bg-white p-2 rounded-lg shadow-sm border border-gray-200 overflow-x-auto w-full md:w-auto">
+                      <span className="py-2 px-2 text-sm font-semibold text-gray-500">Lantai:</span>
+                      {floors.length === 0 && <span className="py-2 px-2 text-sm text-gray-400 italic">Kosong</span>}
+                      {floors.map(floor => (
+                        <button key={floor} onClick={() => setActiveFloor(floor)} className={`px-3 py-1.5 rounded-md font-medium text-sm transition-colors ${activeFloor === floor ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}>Lt.{floor}</button>
+                      ))}
+                      {floors.length > 0 && <button onClick={() => setActiveFloor('ALL')} className={`px-3 py-1.5 rounded-md font-medium text-sm transition-colors ${activeFloor === 'ALL' ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}>Semua</button>}
+                    </div>
+                    {userRole === 'ADMIN' && (
+                      <button onClick={() => requireAccess(['ADMIN'], () => setShowAddModal(true))} className="bg-green-600 hover:bg-green-700 text-white px-4 py-2 rounded-lg font-semibold flex items-center gap-2 shadow-sm w-full md:w-auto justify-center">
+                        👤+ Tambah Peserta
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex-1 overflow-x-auto flex gap-4 md:gap-6 items-start pb-4">
+                    <div className="w-72 md:w-80 flex-shrink-0 bg-gray-200 rounded-xl flex flex-col h-[calc(100vh-220px)] border border-gray-300" onDragOver={handleDragOver} onDrop={(e) => handleDrop(e, null)}>
+                      <div className="p-3 border-b border-gray-300 bg-gray-300 rounded-t-xl"><h2 className="font-bold text-gray-700">⏳ Antrean ({participants.filter(p => p.roomId === null).length})</h2></div>
+                      <div className="p-2 overflow-y-auto flex-1">{participants.filter(p => p.roomId === null).map(renderParticipantCard)}</div>
+                    </div>
+
+                    {rooms.filter(r => activeFloor === 'ALL' || Number(r.floor) === activeFloor).map(room => {
+                      const roomOccupants = participants.filter(p => p.roomId === room.id);
+                      const isFull = roomOccupants.length >= room.capacity;
+                      return (
+                        <div key={room.id} className={`w-72 md:w-80 flex-shrink-0 rounded-xl flex flex-col h-[calc(100vh-220px)] border ${isFull ? 'bg-orange-50 border-orange-200' : 'bg-white border-blue-100 shadow-sm'}`} onDragOver={handleDragOver} onDrop={(e) => handleDrop(e, room.id)}>
+                          <div className={`p-3 border-b rounded-t-xl flex justify-between items-center ${isFull ? 'bg-orange-100' : 'bg-blue-50'}`}>
+                            <div>
+                              <h2 className="font-bold text-gray-800 flex items-center gap-1">{room.name} <span className="text-sm">{getGenderIcon(room.gender)}</span></h2>
+                              <p className="text-[10px] text-gray-500">Lantai {room.floor} • {room.gender || 'Campur'}</p>
+                            </div>
+                            <div className={`text-xs font-bold px-2 py-1 rounded-full ${isFull ? 'bg-orange-200 text-orange-800' : 'bg-blue-200 text-blue-800'}`}>{roomOccupants.length}/{room.capacity}</div>
+                          </div>
+                          <div className="p-2 overflow-y-auto flex-1">{roomOccupants.map(renderParticipantCard)}</div>
+                        </div>
+                      );
+                    })}
+
+                    <div className="w-72 md:w-80 flex-shrink-0 bg-gray-800 rounded-xl flex flex-col h-[calc(100vh-220px)] border border-gray-700 shadow-lg" onDragOver={handleDragOver} onDrop={(e) => handleDrop(e, 'CHECKOUT')}>
+                      <div className="p-3 border-b border-gray-700 bg-gray-900 rounded-t-xl"><h2 className="font-bold text-white">✅ Check-out</h2></div>
+                      <div className="p-2 overflow-y-auto flex-1">{participants.filter(p => p.roomId === 'CHECKOUT').map(renderParticipantCard)}</div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {activeTab === 'keys' && (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 lg:gap-6 h-[calc(100vh-140px)]">
+                  <div className="bg-white rounded-xl shadow-sm border border-gray-200 flex flex-col overflow-hidden">
+                    <div className="p-4 bg-gray-50 border-b"><h2 className="font-bold text-gray-800">🔑 Status Kunci Kamar</h2></div>
+                    <div className="p-4 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {rooms.length === 0 && <p className="text-gray-400 text-sm col-span-2 text-center py-4">Belum ada kamar.</p>}
+                      {rooms.map(room => {
+                        const isAtDesk = room.keyStatus === 'RESEPSIONIS';
+                        return (
+                          <div key={room.id} className={`p-4 rounded-xl border flex flex-col justify-between ${isAtDesk ? 'bg-green-50 border-green-200' : 'bg-yellow-50 border-yellow-200'}`}>
+                            <div className="flex justify-between items-start mb-3">
+                              <span className="font-bold text-gray-800">{room.name}</span>
+                              <span className={`text-[10px] font-bold px-2 py-1 rounded-full ${isAtDesk ? 'bg-green-200 text-green-800' : 'bg-yellow-200 text-yellow-800'}`}>{isAtDesk ? 'DI MEJA' : 'DIBAWA'}</span>
+                            </div>
+                            <button onClick={() => requireAccess(['ADMIN', 'SECURITY'], () => openKeyModal(room.id, room.keyStatus))} className={`w-full py-2 rounded-lg text-sm font-semibold text-white transition-colors ${isAtDesk ? 'bg-green-600 hover:bg-green-700' : 'bg-yellow-600 hover:bg-yellow-700'}`}>
+                              {isAtDesk ? 'Berikan Kunci' : 'Terima Kunci (Titip)'}
+                            </button>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                  <div className="bg-white rounded-xl shadow-sm border border-gray-200 flex flex-col overflow-hidden">
+                    <div className="p-4 bg-gray-50 border-b"><h2 className="font-bold text-gray-800">🗄️ Log Riwayat Kunci Hari Ini</h2></div>
+                    <div className="p-0 overflow-y-auto">
+                      <table className="w-full text-left text-sm">
+                        <thead className="bg-gray-100 text-gray-600 sticky top-0">
+                          <tr><th className="p-3">Waktu</th><th className="p-3">Kamar</th><th className="p-3">Status</th><th className="p-3">Oleh</th></tr>
+                        </thead>
+                        <tbody className="divide-y divide-gray-100">
+                          {keyLogs.length === 0 ? <tr><td colSpan="4" className="text-center p-4 text-gray-400">Belum ada aktivitas</td></tr> : keyLogs.map(log => (
+                            <tr key={log.id} className="hover:bg-gray-50">
+                              <td className="p-3 text-gray-500 text-xs">{log.time}</td>
+                              <td className="p-3 font-semibold">{log.room}</td>
+                              <td className="p-3"><span className={`text-[10px] px-2 py-1 rounded-full ${log.action === 'DITITIP' ? 'bg-green-100 text-green-700' : 'bg-yellow-100 text-yellow-700'}`}>{log.action}</span></td>
+                              <td className="p-3 text-gray-600 text-xs">{log.by} <br/><span className="text-[10px] text-gray-400">Pencatat: {log.admin}</span></td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {activeTab === 'settings' && userRole === 'ADMIN' && (
+                 <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-4 md:p-6 h-[calc(100vh-140px)] overflow-y-auto">
+                 <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-6 gap-3">
+                   <div>
+                     <h2 className="text-xl font-bold text-gray-800">⚙️ Master Data Kamar</h2>
+                   </div>
+                   <button onClick={handleAddRoom} className="bg-blue-600 text-white px-4 py-2 rounded-lg text-sm font-semibold flex items-center gap-2 hover:bg-blue-700 w-full sm:w-auto justify-center">
+                     ➕ Tambah Kamar
+                   </button>
+                 </div>
+
+                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                   {rooms.map(room => (
+                     <div key={room.id} className="border border-gray-200 rounded-lg p-4 flex flex-col gap-3 group hover:border-blue-400 transition-colors relative bg-gray-50">
+                       <button onClick={() => handleDeleteRoom(room.id)} className="absolute top-2 right-2 p-1 text-gray-400 hover:text-red-600 bg-white rounded-full shadow-sm">🗑️</button>
+                       <input type="text" defaultValue={room.name} onBlur={(e) => handleUpdateRoomField(room.id, 'name', e.target.value)} className="font-bold text-gray-800 border-b border-dashed border-gray-300 outline-none w-5/6 pb-1 focus:border-blue-500 bg-transparent text-lg" placeholder="Nama Kamar" />
+                       <div className="flex justify-between text-sm items-center mt-2">
+                         <span className="text-gray-600 font-medium">Lantai:</span>
+                         <input type="number" defaultValue={room.floor} onBlur={(e) => handleUpdateRoomField(room.id, 'floor', e.target.value)} className="border border-gray-300 rounded px-2 py-1 w-16 text-center outline-none bg-white focus:border-blue-500" />
+                       </div>
+                       <div className="flex justify-between text-sm items-center">
+                         <span className="text-gray-600 font-medium">Kapasitas:</span>
+                         <input type="number" defaultValue={room.capacity} onBlur={(e) => handleUpdateRoomField(room.id, 'capacity', e.target.value)} className="border border-gray-300 rounded px-2 py-1 w-16 text-center outline-none bg-white focus:border-blue-500" /> 
+                       </div>
+                       <div className="flex justify-between text-sm items-center border-t border-gray-200 pt-2 mt-1">
+                         <span className="text-gray-600 font-medium">Gender:</span>
+                         <select defaultValue={room.gender || 'Campur'} onBlur={(e) => handleUpdateRoomField(room.id, 'gender', e.target.value)} className="border border-gray-300 rounded px-2 py-1 outline-none bg-white focus:border-blue-500">
+                            <option value="Campur">👫 Campur</option>
+                            <option value="Pria">👨 Pria</option>
+                            <option value="Wanita">👩 Wanita</option>
+                         </select>
+                       </div>
+                     </div>
+                   ))}
+                 </div>
+               </div>
+              )}
+            </main>
+          </div>
+        );
+      }
+
+      const root = ReactDOM.createRoot(document.getElementById('root'));
+      root.render(<App />);
+    </script>
+  </body>
+</html>
